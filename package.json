@@ -5,7 +5,7 @@
   "description": "ShipGate — Context-aware release readiness & blast-radius guard for Jira, Confluence, and Rovo (Codegeist 2026)",
   "license": "MIT",
   "scripts": {
-    "test": "node --test tests/*.test.mjs",
+    "test": "node --experimental-strip-types --no-warnings=ExperimentalWarning --test tests/*.test.mjs",
     "build:ui": "npm --prefix static/shipgate-ui run build",
     "typecheck:backend": "tsc --noEmit",
     "build": "npm run typecheck:backend && npm run build:ui"

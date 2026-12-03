@@ -4,7 +4,6 @@ modules:
       resource: shipgate-ui
       resolver:
         function: shipgate-resolver
-      viewportSize: large
       title: ShipGate Release Guard
       icon: https://developer.atlassian.com/platform/forge/images/icons/issue-panel-icon.svg
 
@@ -16,10 +15,28 @@ modules:
       title: ShipGate Release Board
       icon: https://developer.atlassian.com/platform/forge/images/icons/issue-panel-icon.svg
 
+  jira:workflowValidator:
+    - key: shipgate-deploy-validator
+      name: ShipGate Readiness Gate
+      description: Fail-closed workflow validator that blocks deployment transitions when ShipGate verdict is BLOCK.
+      function: shipgate-validator-fn
+
+  jira:entityProperty:
+    - key: shipgate-property
+      entityType: issue
+      propertyKey: shipgate
+      values:
+        - path: verdict
+          type: string
+          searchAlias: shipgateVerdict
+        - path: score
+          type: number
+          searchAlias: shipgateScore
+
   rovo:agent:
     - key: shipgate-rovo-auditor
       name: ShipGate Release Auditor
-      description: Context-aware release readiness and blast-radius auditor across Jira issues, linked blockers, and Confluence runbooks.
+      description: Context-aware fail-closed release readiness and blast-radius auditor across Jira issues, linked blockers, and Confluence runbooks.
       prompt: >
         You are ShipGate, a fail-closed release readiness auditor for software engineering teams.
         Always inspect live Jira issue blockers, sub-tasks, acceptance criteria, and linked Confluence
@@ -37,45 +54,51 @@ modules:
   action:
     - key: audit-issue-readiness
       name: Audit Issue Readiness
-      function: shipgate-rovo-fn
+      function: shipgate-rovo-audit
       actionVerb: GET
-      description: Evaluates a Jira issue's blockers, sub-tasks, linked Confluence runbook freshness, and returns a deterministic GO/HOLD/BLOCK score.
+      description: Evaluates a Jira issue's blockers, sub-tasks, linked Confluence runbook freshness, and returns a deterministic fail-closed GO/HOLD/BLOCK score.
       inputs:
         issueKey:
           title: Jira Issue Key
           type: string
-          required: true
-          description: Jira issue key such as PAY-412
+          required: false
+          description: Optional Jira issue key (e.g. PAY-412); defaults to the currently open Jira issue in Rovo context.
 
     - key: generate-rollback-plan
       name: Generate Rollback Plan
-      function: shipgate-rovo-fn
+      function: shipgate-rovo-rollback
       actionVerb: GET
       description: Builds a blast-radius rollback checklist tailored to the issue's affected services, schema changes, and feature flags.
       inputs:
         issueKey:
           title: Jira Issue Key
           type: string
-          required: true
-          description: Jira issue key such as PAY-412
+          required: false
+          description: Optional Jira issue key (e.g. PAY-412); defaults to the currently open Jira issue in Rovo context.
 
     - key: post-gate-comment
       name: Post Gate Audit Comment
-      function: shipgate-rovo-fn
+      function: shipgate-rovo-comment
       actionVerb: CREATE
-      description: Posts the verified ShipGate GO/HOLD/BLOCK readiness report as a structured comment on the target Jira issue.
+      description: Posts the verified ShipGate GO/HOLD/BLOCK readiness report as a rich ADF comment on the target Jira issue.
       inputs:
         issueKey:
           title: Jira Issue Key
           type: string
-          required: true
-          description: Jira issue key such as PAY-412
+          required: false
+          description: Optional Jira issue key (e.g. PAY-412); defaults to the currently open Jira issue in Rovo context.
 
   function:
     - key: shipgate-resolver
       handler: index.handler
-    - key: shipgate-rovo-fn
-      handler: rovoActions.run
+    - key: shipgate-rovo-audit
+      handler: rovoActions.audit
+    - key: shipgate-rovo-rollback
+      handler: rovoActions.rollback
+    - key: shipgate-rovo-comment
+      handler: rovoActions.postComment
+    - key: shipgate-validator-fn
+      handler: rovoActions.validateTransition
 
 resources:
   - key: shipgate-ui
@@ -86,6 +109,7 @@ permissions:
     - read:jira-work
     - write:jira-work
     - read:confluence-content.all
+    - read:page:confluence
     - storage:app
 
 app:

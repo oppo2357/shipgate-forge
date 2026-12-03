@@ -1,19 +1,23 @@
 import api, { route } from "@forge/api";
 import { kvs } from "@forge/kvs";
 import {
+  buildJiraGateAdf,
   evaluateReleaseReadiness,
   formatJiraGateComment,
+  normalizePriority,
+  type GateAuditReport,
   type LinkedBlocker,
   type LinkedRunbook,
   type ReleaseContextInput,
 } from "./scoring";
 
-interface StoredIssueState {
+export interface StoredIssueState {
   checklist: ReleaseContextInput["checklist"];
   waiver: ReleaseContextInput["waiver"];
+  maxRunbookAgeDays?: number;
 }
 
-const DEFAULT_CHECKLIST: ReleaseContextInput["checklist"] = {
+export const DEFAULT_CHECKLIST: ReleaseContextInput["checklist"] = {
   featureFlagGuarded: false,
   rollbackVerified: false,
   monitoringAlertsConfigured: false,
@@ -34,12 +38,109 @@ function extractPlainText(adfOrStr: unknown): string {
   return out.join(" ");
 }
 
-export async function fetchLiveIssueContext(issueKey: string): Promise<ReleaseContextInput> {
-  const res = await api
-    .asApp()
-    .requestJira(route`/rest/api/3/issue/${issueKey}?fields=summary,description,priority,status,assignee,labels,subtasks,issuelinks`);
+function getClient(useAppAuth: boolean) {
+  return useAppAuth ? api.asApp() : api.asUser();
+}
+
+export async function loadStoredState(issueIdOrKey: string): Promise<StoredIssueState> {
+  return (
+    (await kvs.get<StoredIssueState>(`shipgate:issueId:${issueIdOrKey}`)) ?? {
+      checklist: { ...DEFAULT_CHECKLIST },
+      waiver: null,
+    }
+  );
+}
+
+export async function saveStoredState(issueIdOrKey: string, state: StoredIssueState): Promise<void> {
+  await kvs.set(`shipgate:issueId:${issueIdOrKey}`, state);
+}
+
+/**
+ * Persist verdict & score to Jira issue entity property (`shipgate`) so teams can
+ * search with JQL (`issue.property[shipgate].verdict = BLOCK`).
+ */
+export async function syncIssueGateProperty(
+  issueKey: string,
+  report: GateAuditReport,
+  useAppAuth = false
+): Promise<void> {
+  try {
+    await getClient(useAppAuth).requestJira(route`/rest/api/3/issue/${issueKey}/properties/shipgate`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        verdict: report.verdict,
+        score: report.score,
+        auditedAt: report.auditedAt,
+      }),
+    });
+  } catch {
+    // Non-fatal if user lacks property write permission
+  }
+}
+
+export async function fetchLiveIssueContext(
+  issueKey: string,
+  options?: { useAppAuth?: boolean }
+): Promise<ReleaseContextInput> {
+  const useAppAuth = options?.useAppAuth ?? false;
+  const client = getClient(useAppAuth);
+
+  let res: Awaited<ReturnType<typeof client.requestJira>>;
+  try {
+    res = await client.requestJira(
+      route`/rest/api/3/issue/${issueKey}?fields=summary,description,priority,status,assignee,labels,subtasks,issuelinks`
+    );
+  } catch (err) {
+    return {
+      issueKey,
+      summary: issueKey,
+      priority: "Highest",
+      status: "Unknown",
+      assignee: "Unassigned",
+      labels: [],
+      description: "",
+      subtasksTotal: 0,
+      subtasksDone: 0,
+      blockers: [],
+      runbooks: [],
+      checklist: { ...DEFAULT_CHECKLIST },
+      waiver: null,
+      dataUnavailable: `Jira API request failed (${err instanceof Error ? err.message : "network error"}).`,
+    };
+  }
+
+  if (!res.ok) {
+    return {
+      issueKey,
+      summary: issueKey,
+      priority: "Highest",
+      status: "Unknown",
+      assignee: "Unassigned",
+      labels: [],
+      description: "",
+      subtasksTotal: 0,
+      subtasksDone: 0,
+      blockers: [],
+      runbooks: [],
+      checklist: { ...DEFAULT_CHECKLIST },
+      waiver: null,
+      dataUnavailable: `Jira returned HTTP ${res.status} for ${issueKey} — verify issue key and user permissions.`,
+    };
+  }
+
   const data = (await res.json()) as Record<string, unknown>;
+  const issueId = String(data.id ?? issueKey);
   const fields = (data.fields ?? {}) as Record<string, unknown>;
+
+  let siteHost = "";
+  try {
+    if (typeof data.self === "string") {
+      siteHost = new URL(data.self).host.toLowerCase();
+    }
+  } catch {
+    siteHost = "";
+  }
 
   const subtasks = Array.isArray(fields.subtasks) ? (fields.subtasks as Array<Record<string, unknown>>) : [];
   const subtasksDone = subtasks.filter((st) => {
@@ -54,7 +155,10 @@ export async function fetchLiveIssueContext(issueKey: string): Promise<ReleaseCo
   for (const lk of links) {
     const typeObj = (lk.type ?? {}) as Record<string, unknown>;
     const inward = (lk.inwardIssue ?? null) as Record<string, unknown> | null;
-    if (inward && String(typeObj.inward ?? "").toLowerCase().includes("block")) {
+    const isBlocksType =
+      String(typeObj.name ?? "").toLowerCase() === "blocks" ||
+      String(typeObj.inward ?? "").toLowerCase().includes("is blocked by");
+    if (inward && isBlocksType) {
       const bf = (inward.fields ?? {}) as Record<string, unknown>;
       const bs = (bf.status ?? {}) as Record<string, unknown>;
       const cat = (bs.statusCategory ?? {}) as Record<string, unknown>;
@@ -64,68 +168,81 @@ export async function fetchLiveIssueContext(issueKey: string): Promise<ReleaseCo
         summary: String(bf.summary ?? ""),
         status: String(bs.name ?? "Open"),
         done: cat.key === "done",
-        priority: (String(bp.name ?? "Medium") as LinkedBlocker["priority"]),
+        priority: normalizePriority(bp.name),
       });
     }
   }
 
-  // Query remote links to discover linked Confluence runbooks
-  const runbooks: LinkedRunbook[] = [];
+  // Parallel Confluence runbook lookup with same-tenant host verification
+  let runbooks: LinkedRunbook[] = [];
   try {
-    const rlRes = await api.asApp().requestJira(route`/rest/api/3/issue/${issueKey}/remotelink`);
-    const rls = (await rlRes.json()) as Array<Record<string, unknown>>;
-    for (const rl of Array.isArray(rls) ? rls : []) {
-      const obj = (rl.object ?? {}) as Record<string, unknown>;
-      const url = String(obj.url ?? "");
-      if (url.includes("/wiki/") || String(rl.application ?? "").toLowerCase().includes("confluence")) {
-        const pageIdMatch = url.match(/pages\/(\d+)/);
-        let daysSinceUpdate = 30;
-        let hasRollbackSection = false;
-        if (pageIdMatch?.[1]) {
+    const rlRes = await client.requestJira(route`/rest/api/3/issue/${issueKey}/remotelink`);
+    if (rlRes.ok) {
+      const rls = (await rlRes.json()) as Array<Record<string, unknown>>;
+      const confluenceLinks = (Array.isArray(rls) ? rls : []).filter((rl) => {
+        const obj = (rl.object ?? {}) as Record<string, unknown>;
+        const url = String(obj.url ?? "");
+        if (!url.includes("/wiki/")) return false;
+        if (siteHost) {
           try {
-            const cRes = await api
-              .asApp()
-              .requestConfluence(route`/wiki/api/v2/pages/${pageIdMatch[1]}?body-format=storage`);
-            if (cRes.ok) {
-              const cPage = (await cRes.json()) as Record<string, unknown>;
-              const ver = (cPage.version ?? {}) as Record<string, unknown>;
-              const created = Date.parse(String(ver.createdAt ?? ""));
-              if (!Number.isNaN(created)) {
-                daysSinceUpdate = Math.max(0, Math.floor((Date.now() - created) / 86_400_000));
-              }
-              const bodyStr = JSON.stringify(cPage.body ?? "");
-              hasRollbackSection = /rollback|revert|mitigation|backout/i.test(bodyStr);
-            }
+            return new URL(url).host.toLowerCase() === siteHost;
           } catch {
-            // Preserve remote link metadata if Confluence scope not yet authorized
+            return false;
           }
         }
-        runbooks.push({
-          id: pageIdMatch?.[1] ?? String(rl.id ?? "rb"),
-          title: String(obj.title ?? "Linked Confluence Runbook"),
-          url,
-          daysSinceUpdate,
-          hasRollbackSection,
-        });
-      }
+        return true;
+      });
+
+      runbooks = await Promise.all(
+        confluenceLinks.map(async (rl): Promise<LinkedRunbook> => {
+          const obj = (rl.object ?? {}) as Record<string, unknown>;
+          const url = String(obj.url ?? "");
+          const pageIdMatch = url.match(/pages\/(\d+)/);
+          let daysSinceUpdate: number | null = null;
+          let hasRollbackSection = false;
+          if (pageIdMatch?.[1]) {
+            try {
+              const cRes = await client.requestConfluence(
+                route`/wiki/api/v2/pages/${pageIdMatch[1]}?body-format=storage`
+              );
+              if (cRes.ok) {
+                const cPage = (await cRes.json()) as Record<string, unknown>;
+                const ver = (cPage.version ?? {}) as Record<string, unknown>;
+                const created = Date.parse(String(ver.createdAt ?? ""));
+                if (!Number.isNaN(created)) {
+                  daysSinceUpdate = Math.max(0, Math.floor((Date.now() - created) / 86_400_000));
+                }
+                const bodyStr = JSON.stringify(cPage.body ?? "");
+                hasRollbackSection = /rollback|revert|mitigation|backout/i.test(bodyStr);
+              }
+            } catch {
+              daysSinceUpdate = null;
+            }
+          }
+          return {
+            id: pageIdMatch?.[1] ?? String(rl.id ?? "rb"),
+            title: String(obj.title ?? "Linked Confluence Runbook"),
+            url,
+            daysSinceUpdate,
+            hasRollbackSection,
+          };
+        })
+      );
     }
   } catch {
-    // Graceful fallback when no remote links exist
+    runbooks = [];
   }
 
-  const stored = (await kvs.get<StoredIssueState>(`shipgate:issue:${issueKey}`)) ?? {
-    checklist: { ...DEFAULT_CHECKLIST },
-    waiver: null,
-  };
-
+  const stored = await loadStoredState(issueId);
   const priorityObj = (fields.priority ?? {}) as Record<string, unknown>;
   const statusObj = (fields.status ?? {}) as Record<string, unknown>;
   const assigneeObj = (fields.assignee ?? {}) as Record<string, unknown>;
 
   return {
+    issueId,
     issueKey,
     summary: String(fields.summary ?? issueKey),
-    priority: (String(priorityObj.name ?? "Medium") as ReleaseContextInput["priority"]),
+    priority: normalizePriority(priorityObj.name),
     status: String(statusObj.name ?? "In Progress"),
     assignee: String(assigneeObj.displayName ?? "Unassigned"),
     labels: Array.isArray(fields.labels) ? fields.labels.map(String) : [],
@@ -136,53 +253,123 @@ export async function fetchLiveIssueContext(issueKey: string): Promise<ReleaseCo
     runbooks,
     checklist: stored.checklist,
     waiver: stored.waiver ?? null,
+    policy: {
+      maxRunbookAgeDays: stored.maxRunbookAgeDays ?? 60,
+      requireRollbackForHighPriority: true,
+    },
   };
 }
 
-export async function run(payload: { issueKey?: string; actionKey?: string }, context?: { moduleKey?: string }) {
-  const issueKey = String(payload.issueKey ?? "").trim().toUpperCase();
-  if (!issueKey) {
-    return { error: "Missing required input: issueKey (e.g., PAY-412)" };
-  }
+export async function fetchProjectReleaseBoard(
+  projectKey: string
+): Promise<Array<{ context: ReleaseContextInput; report: GateAuditReport }>> {
+  const jql = `project = "${projectKey.replace(/"/g, "")}" AND statusCategory != Done ORDER BY priority DESC, updated DESC`;
+  const res = await api
+    .asUser()
+    .requestJira(route`/rest/api/3/search/jql?jql=${jql}&maxResults=10&fields=key`);
+  if (!res.ok) return [];
+  const data = (await res.json()) as { issues?: Array<{ key?: string }> };
+  const keys = (data.issues ?? []).map((i) => String(i.key ?? "")).filter(Boolean);
+  const contexts = await Promise.all(keys.map((k) => fetchLiveIssueContext(k)));
+  return contexts.map((ctx) => ({ context: ctx, report: evaluateReleaseReadiness(ctx) }));
+}
 
+export async function postGateComment(issueKey: string): Promise<{
+  ok: boolean;
+  status: number;
+  commentText: string;
+  report: GateAuditReport;
+}> {
   const issueCtx = await fetchLiveIssueContext(issueKey);
   const report = evaluateReleaseReadiness(issueCtx);
-  const moduleKey = context?.moduleKey ?? payload.actionKey ?? "audit-issue-readiness";
+  await syncIssueGateProperty(issueKey, report, false);
+  const commentText = formatJiraGateComment(report);
+  const adfBody = buildJiraGateAdf(report);
 
-  if (moduleKey === "generate-rollback-plan") {
-    return {
-      issueKey,
-      verdict: report.verdict,
-      blastCategories: report.blastCategories,
-      rollbackSteps: report.rollbackSteps,
-    };
+  const res = await api.asUser().requestJira(route`/rest/api/3/issue/${issueKey}/comment`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ body: adfBody }),
+  });
+
+  return { ok: res.ok, status: res.status, commentText, report };
+}
+
+type RovoActionPayload = {
+  issueKey?: string;
+  context?: { jira?: { issueKey?: string } };
+};
+
+function resolveRovoIssueKey(payload: RovoActionPayload): string {
+  const raw = payload.issueKey ?? payload.context?.jira?.issueKey ?? "";
+  return String(raw).trim().toUpperCase();
+}
+
+export async function audit(payload: RovoActionPayload) {
+  const issueKey = resolveRovoIssueKey(payload);
+  if (!issueKey) {
+    return { error: "Missing Jira issueKey. Open an issue or specify e.g. PAY-412." };
   }
-
-  if (moduleKey === "post-gate-comment") {
-    const commentText = formatJiraGateComment(report);
-    const commentRes = await api.asApp().requestJira(route`/rest/api/3/issue/${issueKey}/comment`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        body: {
-          type: "doc",
-          version: 1,
-          content: [
-            {
-              type: "paragraph",
-              content: [{ type: "text", text: commentText }],
-            },
-          ],
-        },
-      }),
-    });
-    return {
-      posted: commentRes.ok,
-      status: commentRes.status,
-      verdict: report.verdict,
-      score: report.score,
-    };
-  }
-
+  const issueCtx = await fetchLiveIssueContext(issueKey);
+  const report = evaluateReleaseReadiness(issueCtx);
+  await syncIssueGateProperty(issueKey, report, false);
   return report;
+}
+
+export async function rollback(payload: RovoActionPayload) {
+  const issueKey = resolveRovoIssueKey(payload);
+  if (!issueKey) {
+    return { error: "Missing Jira issueKey. Open an issue or specify e.g. PAY-412." };
+  }
+  const issueCtx = await fetchLiveIssueContext(issueKey);
+  const report = evaluateReleaseReadiness(issueCtx);
+  return {
+    issueKey,
+    verdict: report.verdict,
+    blastCategories: report.blastCategories,
+    rollbackSteps: report.rollbackSteps,
+  };
+}
+
+export async function postComment(payload: RovoActionPayload) {
+  const issueKey = resolveRovoIssueKey(payload);
+  if (!issueKey) {
+    return { error: "Missing Jira issueKey. Open an issue or specify e.g. PAY-412." };
+  }
+  const res = await postGateComment(issueKey);
+  return {
+    posted: res.ok,
+    status: res.status,
+    verdict: res.report.verdict,
+    score: res.report.score,
+  };
+}
+
+/**
+ * Native jira:workflowValidator handler: genuinely blocks Jira workflow transitions
+ * (e.g. In Review -> Deploy) whenever ShipGate verdict is BLOCK.
+ */
+export async function validateTransition(event: { issue?: { key?: string } }) {
+  const issueKey = String(event?.issue?.key ?? "").trim().toUpperCase();
+  if (!issueKey) {
+    return {
+      result: false,
+      errorMessage: "ShipGate BLOCK: missing Jira issue context for release validation.",
+    };
+  }
+  const issueCtx = await fetchLiveIssueContext(issueKey, { useAppAuth: true });
+  const report = evaluateReleaseReadiness(issueCtx);
+  await syncIssueGateProperty(issueKey, report, true);
+
+  if (report.verdict === "BLOCK") {
+    const blockers = report.findings
+      .filter((f) => f.severity === "BLOCKER")
+      .map((f) => f.title)
+      .join("; ");
+    return {
+      result: false,
+      errorMessage: `ShipGate BLOCK (${report.score}/100): ${blockers || "Release readiness gate failed."}`,
+    };
+  }
+  return { result: true };
 }

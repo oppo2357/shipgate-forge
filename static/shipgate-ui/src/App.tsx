@@ -48,11 +48,24 @@ export default function App() {
   useEffect(() => {
     let active = true;
     const probeForge = async () => {
-      const res = await safeForgeInvoke<{ mode?: string; context?: ReleaseContextInput }>("getIssueAudit");
-      if (active && res?.context) {
+      const res = await safeForgeInvoke<{
+        mode?: string;
+        context?: ReleaseContextInput;
+        items?: Array<{ context: ReleaseContextInput }>;
+      }>("getIssueAudit");
+      if (!active || !res) return;
+      if (res.context) {
         setForgeConnected(true);
         setIssues([res.context]);
         setActiveKey(res.context.issueKey);
+        if (res.context.policy?.maxRunbookAgeDays) {
+          setMaxRunbookAgeDays(res.context.policy.maxRunbookAgeDays);
+        }
+      } else if (res.mode === "project" && Array.isArray(res.items) && res.items.length > 0) {
+        setForgeConnected(true);
+        const liveIssues = res.items.map((x) => x.context);
+        setIssues(liveIssues);
+        setActiveKey(liveIssues[0].issueKey);
       }
     };
     void probeForge();
@@ -86,17 +99,24 @@ export default function App() {
       ...currentIssue.checklist,
       [field]: !currentIssue.checklist[field],
     };
-    updateCurrentIssue((prev) => ({ ...prev, checklist: nextChecklist }));
     if (forgeConnected) {
-      await safeForgeInvoke("saveChecklist", {
-        issueKey: currentIssue.issueKey,
+      const saved = await safeForgeInvoke<{ ok?: boolean; context?: ReleaseContextInput }>("saveChecklist", {
         checklist: nextChecklist,
-        waiver: currentIssue.waiver,
+        maxRunbookAgeDays,
       });
+      if (saved?.context) {
+        updateCurrentIssue(() => saved.context!);
+        return;
+      }
     }
+    updateCurrentIssue((prev) => ({ ...prev, checklist: nextChecklist }));
   };
 
   const toggleBlockerDone = (blockerKey: string) => {
+    if (forgeConnected) {
+      setNotice("Resolve linked blockers directly in Jira to satisfy the live ShipGate workflow gate.");
+      return;
+    }
     updateCurrentIssue((prev) => ({
       ...prev,
       blockers: prev.blockers.map((b) =>
@@ -106,10 +126,18 @@ export default function App() {
   };
 
   const completeAllSubtasks = () => {
+    if (forgeConnected) {
+      setNotice("Complete sub-tasks directly in Jira to update live release readiness.");
+      return;
+    }
     updateCurrentIssue((prev) => ({ ...prev, subtasksDone: prev.subtasksTotal }));
   };
 
   const refreshRunbook = (runbookId: string) => {
+    if (forgeConnected) {
+      setNotice("Update the linked Confluence runbook directly in Confluence to refresh its timestamp.");
+      return;
+    }
     updateCurrentIssue((prev) => ({
       ...prev,
       runbooks: prev.runbooks.map((r) =>
@@ -118,14 +146,33 @@ export default function App() {
     }));
   };
 
-  const handleApplyWaiver = (e: FormEvent) => {
+  const handleApplyWaiver = async (e: FormEvent) => {
     e.preventDefault();
-    if (waiverReason.trim().length < 8) return;
+    const cleanReason = waiverReason.trim();
+    if (cleanReason.length < 8) return;
+    if (forgeConnected) {
+      const saved = await safeForgeInvoke<{ ok?: boolean; context?: ReleaseContextInput; error?: string }>(
+        "saveChecklist",
+        {
+          checklist: currentIssue.checklist,
+          waiverReason: cleanReason,
+          maxRunbookAgeDays,
+        }
+      );
+      if (saved?.context) {
+        updateCurrentIssue(() => saved.context!);
+        setWaiverReason("");
+        setNotice(`24h server-signed exception waiver attached to ${currentIssue.issueKey}.`);
+      } else {
+        setNotice(saved?.error ?? "Could not persist waiver in Jira context.");
+      }
+      return;
+    }
     updateCurrentIssue((prev) => ({
       ...prev,
       waiver: {
-        approvedBy: "Release Manager",
-        reason: waiverReason.trim(),
+        approvedBy: "Sandbox Release Manager",
+        reason: cleanReason,
         expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
       },
     }));
@@ -133,7 +180,7 @@ export default function App() {
     setNotice(`24h signed exception waiver attached to ${currentIssue.issueKey} (BLOCK downgraded to HOLD).`);
   };
 
-  const handleRunRovoAction = (actionKey: "audit-issue-readiness" | "generate-rollback-plan" | "post-gate-comment") => {
+  const handleRunRovoAction = async (actionKey: "audit-issue-readiness" | "generate-rollback-plan" | "post-gate-comment") => {
     if (actionKey === "audit-issue-readiness") {
       setRovoOutput(
         `// rovo:agent -> action: audit-issue-readiness({ issueKey: "${currentIssue.issueKey}" })\n` +
@@ -162,7 +209,13 @@ export default function App() {
         `// rovo:agent -> action: post-gate-comment({ issueKey: "${currentIssue.issueKey}" })\n` + comment
       );
       if (forgeConnected) {
-        void safeForgeInvoke("postAuditComment", { issueKey: currentIssue.issueKey });
+        const posted = await safeForgeInvoke<{ ok?: boolean }>("postAuditComment");
+        setNotice(
+          posted?.ok
+            ? `Posted rich ADF ShipGate audit comment to ${currentIssue.issueKey}.`
+            : `Failed to post comment to ${currentIssue.issueKey} — verify Jira permissions.`
+        );
+        return;
       }
       setNotice(`Prepared signed ShipGate audit comment for Jira issue ${currentIssue.issueKey}.`);
     }
@@ -340,7 +393,7 @@ export default function App() {
                     <FileText size={13} />
                     {rb.title}
                   </span>
-                  {(rb.daysSinceUpdate > maxRunbookAgeDays || !rb.hasRollbackSection) && (
+                  {(rb.daysSinceUpdate === null || rb.daysSinceUpdate > maxRunbookAgeDays || !rb.hasRollbackSection) && (
                     <button
                       type="button"
                       className="btn sm"
@@ -352,7 +405,7 @@ export default function App() {
                   )}
                 </div>
                 <div className="finding-detail">
-                  Updated {rb.daysSinceUpdate}d ago · Rollback section:{" "}
+                  {rb.daysSinceUpdate === null ? "Freshness unverified" : `Updated ${rb.daysSinceUpdate}d ago`} · Rollback section:{" "}
                   <strong>{rb.hasRollbackSection ? "Present" : "Missing"}</strong>
                 </div>
               </div>

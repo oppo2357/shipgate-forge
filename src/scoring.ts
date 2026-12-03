@@ -2,26 +2,29 @@ export type GateVerdict = "GO" | "HOLD" | "BLOCK";
 
 export type BlastCategory = "DB_MIGRATION" | "API_BREAKING" | "AUTH_SECURITY" | "BILLING_PAYMENTS" | "INFRA_CONFIG";
 
+export type NormalizedPriority = "Highest" | "High" | "Medium" | "Low";
+
 export interface LinkedBlocker {
   key: string;
   summary: string;
   status: string;
   done: boolean;
-  priority: "Highest" | "High" | "Medium" | "Low";
+  priority: NormalizedPriority;
 }
 
 export interface LinkedRunbook {
   id: string;
   title: string;
   url: string;
-  daysSinceUpdate: number;
+  daysSinceUpdate: number | null;
   hasRollbackSection: boolean;
 }
 
 export interface ReleaseContextInput {
+  issueId?: string;
   issueKey: string;
   summary: string;
-  priority: "Highest" | "High" | "Medium" | "Low";
+  priority: NormalizedPriority;
   status: string;
   assignee: string;
   labels: string[];
@@ -45,6 +48,8 @@ export interface ReleaseContextInput {
     maxRunbookAgeDays: number;
     requireRollbackForHighPriority: boolean;
   };
+  /** Fail-closed flag when live Jira/Confluence metadata could not be verified. */
+  dataUnavailable?: string;
 }
 
 export interface GateCheckFinding {
@@ -66,27 +71,104 @@ export interface GateAuditReport {
   auditedAt: string;
 }
 
+/**
+ * Fail-closed priority normalizer: handles custom Jira priority schemes (Blocker/Critical/P0/P1)
+ * and treats unrecognized non-empty priority labels conservatively as High.
+ */
+export function normalizePriority(raw: unknown): NormalizedPriority {
+  const s = String(raw ?? "").trim().toLowerCase();
+  if (!s) return "High";
+  if (/(highest|blocker|critical|sev0|sev1|p0|urgent|emergency)/.test(s)) return "Highest";
+  if (/(high|major|p1|sev2)/.test(s)) return "High";
+  if (/(medium|normal|moderate|p2|sev3)/.test(s)) return "Medium";
+  if (/(low|lowest|minor|trivial|p3|p4|sev4)/.test(s)) return "Low";
+  return "High";
+}
+
 export function detectBlastCategories(summary: string, description: string, labels: string[]): BlastCategory[] {
-  const hay = `${summary} ${description} ${labels.join(" ")}`.toLowerCase();
+  const labelSet = new Set(labels.map((l) => l.trim().toLowerCase()));
+  const text = `${summary} ${description}`.toLowerCase();
   const out: BlastCategory[] = [];
-  if (/(migration|schema|alter table|postgres|prisma|index|backfill)/.test(hay)) out.push("DB_MIGRATION");
-  if (/(breaking|deprecat|v2|openapi|graphql|webhook|contract)/.test(hay)) out.push("API_BREAKING");
-  if (/(auth|oauth|jwt|rbac|permission|token|kms|secret)/.test(hay)) out.push("AUTH_SECURITY");
-  if (/(stripe|billing|invoice|payout|settlement|charge|refund|ledger)/.test(hay)) out.push("BILLING_PAYMENTS");
-  if (/(terraform|k8s|kubernetes|redis|ttl|cdn|cloudflare|nginx|worker)/.test(hay)) out.push("INFRA_CONFIG");
+
+  if (
+    labelSet.has("migration") ||
+    labelSet.has("db") ||
+    labelSet.has("database") ||
+    labelSet.has("schema") ||
+    /\b(migration|schema|alter\s+table|postgres|postgresql|prisma|backfill|db\s+index|create\s+index)\b/.test(text)
+  ) {
+    out.push("DB_MIGRATION");
+  }
+  if (
+    labelSet.has("api-breaking") ||
+    labelSet.has("breaking-change") ||
+    labelSet.has("api") ||
+    /\b(breaking\s+change|deprecat\w*|openapi|graphql\s+schema|webhook\s+contract|api\s+v[2-9])\b/.test(text)
+  ) {
+    out.push("API_BREAKING");
+  }
+  if (
+    labelSet.has("auth") ||
+    labelSet.has("security") ||
+    labelSet.has("iam") ||
+    /\b(oauth|oidc|jwt|rbac|saml|kms|secret\s+rotation|auth\s+token|session\s+token|permission\s+policy|authentication|authorization)\b/.test(
+      text
+    )
+  ) {
+    out.push("AUTH_SECURITY");
+  }
+  if (
+    labelSet.has("billing") ||
+    labelSet.has("payments") ||
+    labelSet.has("stripe") ||
+    /\b(stripe|billing|invoice|payout|settlement|refund|ledger|payment\s+charge|credit\s+card)\b/.test(text)
+  ) {
+    out.push("BILLING_PAYMENTS");
+  }
+  if (
+    labelSet.has("infra") ||
+    labelSet.has("infrastructure") ||
+    labelSet.has("k8s") ||
+    /\b(terraform|k8s|kubernetes|redis|cloudflare|nginx|ingress|helm\s+chart|cdn\s+ttl)\b/.test(text)
+  ) {
+    out.push("INFRA_CONFIG");
+  }
   return out;
 }
 
-export function evaluateReleaseReadiness(input: ReleaseContextInput): GateAuditReport {
+export function evaluateReleaseReadiness(input: ReleaseContextInput, nowMs = Date.now()): GateAuditReport {
   const maxRunbookAge = input.policy?.maxRunbookAgeDays ?? 60;
   const requireRollbackHigh = input.policy?.requireRollbackForHighPriority ?? true;
+  const blastCategories = detectBlastCategories(input.summary, input.description, input.labels);
+
+  // Fail-closed: if live Jira metadata could not be verified, always BLOCK with 0/100
+  if (input.dataUnavailable) {
+    return {
+      issueKey: input.issueKey,
+      score: 0,
+      verdict: "BLOCK",
+      blastCategories,
+      findings: [
+        {
+          id: "data-unavailable",
+          severity: "BLOCKER",
+          title: "Fail-closed: Jira issue metadata unavailable",
+          detail: input.dataUnavailable,
+          pointsDelta: -100,
+        },
+      ],
+      rollbackSteps: [
+        `1. Do not deploy ${input.issueKey} until Jira API permissions and issue existence are verified.`,
+      ],
+      waiverActive: false,
+      auditedAt: new Date(nowMs).toISOString(),
+    };
+  }
 
   let score = 100;
   const findings: GateCheckFinding[] = [];
   let hardBlockerCount = 0;
   let warningCount = 0;
-
-  const blastCategories = detectBlastCategories(input.summary, input.description, input.labels);
 
   // 1. Linked Jira Blockers
   const openBlockers = input.blockers.filter((b) => !b.done);
@@ -106,7 +188,10 @@ export function evaluateReleaseReadiness(input: ReleaseContextInput): GateAuditR
       id: "open-blockers",
       severity: "PASS",
       title: "Zero unresolved Jira blockers",
-      detail: input.blockers.length > 0 ? `All ${input.blockers.length} linked blocker(s) resolved.` : "No blocking links attached.",
+      detail:
+        input.blockers.length > 0
+          ? `All ${input.blockers.length} linked blocker(s) resolved.`
+          : "No blocking links attached.",
       pointsDelta: 0,
     });
   }
@@ -153,35 +238,57 @@ export function evaluateReleaseReadiness(input: ReleaseContextInput): GateAuditR
       pointsDelta: -penalty,
     });
   } else {
-    const freshest = [...input.runbooks].sort((a, b) => a.daysSinceUpdate - b.daysSinceUpdate)[0];
-    if (freshest.daysSinceUpdate > maxRunbookAge) {
+    const verifiedRunbooks = input.runbooks.filter((r) => r.daysSinceUpdate !== null);
+    if (verifiedRunbooks.length === 0) {
       score -= 12;
       warningCount += 1;
       findings.push({
         id: "confluence-runbook",
         severity: "WARNING",
-        title: `Linked Confluence runbook is stale (${freshest.daysSinceUpdate}d old)`,
-        detail: `"${freshest.title}" exceeds the ${maxRunbookAge}-day freshness policy.`,
+        title: "Confluence runbook freshness unverified",
+        detail: `Could not read page metadata for "${input.runbooks[0].title}". Confirm read:page:confluence permission and page link.`,
         pointsDelta: -12,
       });
-    } else if (!freshest.hasRollbackSection && requireRollbackHigh && (input.priority === "Highest" || input.priority === "High")) {
-      score -= 15;
-      hardBlockerCount += 1;
-      findings.push({
-        id: "confluence-runbook",
-        severity: "BLOCKER",
-        title: "Confluence runbook missing Rollback section",
-        detail: `"${freshest.title}" was updated ${freshest.daysSinceUpdate}d ago but lacks explicit rollback commands.`,
-        pointsDelta: -15,
-      });
     } else {
-      findings.push({
-        id: "confluence-runbook",
-        severity: "PASS",
-        title: `Confluence runbook fresh (${freshest.daysSinceUpdate}d ago)`,
-        detail: `"${freshest.title}" verified with rollback procedure.`,
-        pointsDelta: 0,
-      });
+      const freshest = [...verifiedRunbooks].sort(
+        (a, b) => (a.daysSinceUpdate ?? 9999) - (b.daysSinceUpdate ?? 9999)
+      )[0];
+      const age = freshest.daysSinceUpdate ?? 9999;
+      if (age > maxRunbookAge) {
+        score -= 12;
+        warningCount += 1;
+        findings.push({
+          id: "confluence-runbook",
+          severity: "WARNING",
+          title: `Linked Confluence runbook is stale (${age}d old)`,
+          detail: `"${freshest.title}" exceeds the ${maxRunbookAge}-day freshness policy.`,
+          pointsDelta: -12,
+        });
+      } else if (
+        !freshest.hasRollbackSection &&
+        requireRollbackHigh &&
+        (input.priority === "Highest" || input.priority === "High")
+      ) {
+        score -= 15;
+        hardBlockerCount += 1;
+        findings.push({
+          id: "confluence-runbook",
+          severity: "BLOCKER",
+          title: "Confluence runbook missing Rollback section",
+          detail: `"${freshest.title}" was updated ${age}d ago but lacks explicit rollback commands.`,
+          pointsDelta: -15,
+        });
+      } else {
+        findings.push({
+          id: "confluence-runbook",
+          severity: "PASS",
+          title: `Confluence runbook fresh (${age}d ago)`,
+          detail: freshest.hasRollbackSection
+            ? `"${freshest.title}" verified with rollback procedure.`
+            : `"${freshest.title}" updated within ${maxRunbookAge}d policy.`,
+          pointsDelta: 0,
+        });
+      }
     }
   }
 
@@ -261,14 +368,40 @@ export function evaluateReleaseReadiness(input: ReleaseContextInput): GateAuditR
     findings.push({
       id: "feature-flag",
       severity: "WARNING",
-      title: "Feature flag / gradual canary rollout unchecked",
+      title: "Feature flag kill-switch unchecked",
       detail: "Wrap high-blast paths behind a kill-switch flag for instant mitigation.",
       pointsDelta: -6,
     });
   }
 
+  if (!input.checklist.canaryPlanApproved && blastCategories.length > 0) {
+    score -= 6;
+    warningCount += 1;
+    findings.push({
+      id: "canary-plan",
+      severity: "WARNING",
+      title: "Canary rollout plan unapproved",
+      detail: "Approve staged traffic ramp (e.g. 5% -> 25% -> 100%) before production deploy.",
+      pointsDelta: -6,
+    });
+  } else if (input.checklist.canaryPlanApproved && blastCategories.length > 0) {
+    findings.push({
+      id: "canary-plan",
+      severity: "PASS",
+      title: "Canary rollout plan approved",
+      detail: "Staged rollout gates confirmed for high-blast change.",
+      pointsDelta: 0,
+    });
+  }
+
   const boundedScore = Math.max(0, Math.min(100, score));
-  const waiverActive = Boolean(input.waiver && input.waiver.reason.trim().length >= 8);
+  const waiverExpiresMs = input.waiver?.expiresAt ? Date.parse(input.waiver.expiresAt) : Number.NaN;
+  const waiverActive = Boolean(
+    input.waiver &&
+      input.waiver.reason.trim().length >= 8 &&
+      Number.isFinite(waiverExpiresMs) &&
+      waiverExpiresMs > nowMs
+  );
 
   let verdict: GateVerdict = "GO";
   if (hardBlockerCount > 0 || boundedScore < 60) {
@@ -277,24 +410,30 @@ export function evaluateReleaseReadiness(input: ReleaseContextInput): GateAuditR
     verdict = "HOLD";
   }
 
-  const rollbackSteps: string[] = [
-    `1. Freeze rollout for ${input.issueKey} and toggle feature flag OFF (target < 60s mitigation).`,
+  // Dynamically number rollback steps sequentially without gaps
+  const rawSteps: string[] = [
+    `Freeze rollout for ${input.issueKey} and toggle feature flag OFF (target < 60s mitigation).`,
   ];
   if (blastCategories.includes("DB_MIGRATION")) {
-    rollbackSteps.push("2. Confirm schema migration is backward-compatible (expand-only); do NOT run destructive down-migration until read traffic drains.");
+    rawSteps.push(
+      "Confirm schema migration is backward-compatible (expand-only); do NOT run destructive down-migration until read traffic drains."
+    );
   }
   if (blastCategories.includes("BILLING_PAYMENTS")) {
-    rollbackSteps.push("3. Pause settlement/billing worker queue and run idempotency reconciliation ledger check before re-enabling.");
+    rawSteps.push(
+      "Pause settlement/billing worker queue and run idempotency reconciliation ledger check before re-enabling."
+    );
   }
   if (blastCategories.includes("API_BREAKING")) {
-    rollbackSteps.push("4. Restore previous API gateway routing rule / version header pin for downstream consumers.");
+    rawSteps.push("Restore previous API gateway routing rule / version header pin for downstream consumers.");
   }
   if (blastCategories.includes("AUTH_SECURITY")) {
-    rollbackSteps.push("5. Revoke any newly minted signing keys and verify session validation fallback.");
+    rawSteps.push("Revoke any newly minted signing keys and verify session validation fallback.");
   }
-  rollbackSteps.push(
-    `${rollbackSteps.length + 1}. Verify error rate < 0.1% and p99 latency baseline for 15 minutes, then post incident status back on ${input.issueKey}.`
+  rawSteps.push(
+    `Verify error rate < 0.1% and p99 latency baseline for 15 minutes, then post incident status back on ${input.issueKey}.`
   );
+  const rollbackSteps = rawSteps.map((step, i) => `${i + 1}. ${step}`);
 
   return {
     issueKey: input.issueKey,
@@ -304,7 +443,7 @@ export function evaluateReleaseReadiness(input: ReleaseContextInput): GateAuditR
     findings,
     rollbackSteps,
     waiverActive,
-    auditedAt: new Date().toISOString(),
+    auditedAt: new Date(nowMs).toISOString(),
   };
 }
 
@@ -321,4 +460,80 @@ export function formatJiraGateComment(report: GateAuditReport): string {
     ...report.rollbackSteps.map((s) => `- ${s}`),
   ];
   return lines.join("\n");
+}
+
+/**
+ * Rich Atlassian Document Format (ADF) generator for Jira comments:
+ * uses verdict-colored panel, structured headings, and bulletLists so comments render cleanly in Jira Cloud.
+ */
+export function buildJiraGateAdf(report: GateAuditReport): Record<string, unknown> {
+  const panelType =
+    report.verdict === "GO" ? "success" : report.verdict === "HOLD" ? "warning" : "error";
+  const blastText =
+    report.blastCategories.length > 0 ? report.blastCategories.join(", ") : "Standard";
+
+  return {
+    type: "doc",
+    version: 1,
+    content: [
+      {
+        type: "panel",
+        attrs: { panelType },
+        content: [
+          {
+            type: "paragraph",
+            content: [
+              {
+                type: "text",
+                text: `ShipGate Release Audit — Verdict: ${report.verdict} (${report.score}/100)`,
+                marks: [{ type: "strong" }],
+              },
+              { type: "hardBreak" },
+              {
+                type: "text",
+                text: `Issue: ${report.issueKey} | Blast Radius: ${blastText}${report.waiverActive ? " | Active 24h Waiver" : ""}`,
+              },
+            ],
+          },
+        ],
+      },
+      {
+        type: "heading",
+        attrs: { level: 3 },
+        content: [{ type: "text", text: "Gate Findings" }],
+      },
+      {
+        type: "bulletList",
+        content: report.findings.map((f) => ({
+          type: "listItem",
+          content: [
+            {
+              type: "paragraph",
+              content: [
+                { type: "text", text: `[${f.severity}] ${f.title}: `, marks: [{ type: "strong" }] },
+                { type: "text", text: f.detail },
+              ],
+            },
+          ],
+        })),
+      },
+      {
+        type: "heading",
+        attrs: { level: 3 },
+        content: [{ type: "text", text: "Rollback Checklist" }],
+      },
+      {
+        type: "bulletList",
+        content: report.rollbackSteps.map((step) => ({
+          type: "listItem",
+          content: [
+            {
+              type: "paragraph",
+              content: [{ type: "text", text: step }],
+            },
+          ],
+        })),
+      },
+    ],
+  };
 }
