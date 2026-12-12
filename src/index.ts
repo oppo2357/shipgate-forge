@@ -34,7 +34,7 @@ resolver.define("getIssueAudit", async ({ context }) => {
     const items = await fetchProjectReleaseBoard(projectKey);
     return { mode: "project", projectKey, items };
   }
-  return { mode: "project", issueKey: null, report: null, items: [] };
+  throw new Error("Missing Jira project or issue context");
 });
 
 resolver.define("saveChecklist", async ({ payload, context }) => {

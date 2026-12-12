@@ -30,7 +30,10 @@ async function safeForgeInvoke<T>(fnName: string, payload?: Record<string, unkno
 }
 
 export default function App() {
-  const [forgeConnected, setForgeConnected] = useState(false);
+  const [view, setView] = useState<"sandbox" | "loading" | "empty" | "error" | "live">(
+    () => window === window.parent ? "sandbox" : "loading"
+  );
+  const forgeConnected = view === "live";
   const [issues, setIssues] = useState<ReleaseContextInput[]>(() =>
     SAMPLE_ISSUES.map((x) => ({
       ...x,
@@ -40,12 +43,15 @@ export default function App() {
     }))
   );
   const [activeKey, setActiveKey] = useState<string>(SAMPLE_ISSUES[0].issueKey);
-  const [maxRunbookAgeDays, setMaxRunbookAgeDays] = useState<number>(60);
+  const [projectView, setProjectView] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [sandboxDays, setSandboxDays] = useState<number>(60);
   const [waiverReason, setWaiverReason] = useState("");
   const [rovoOutput, setRovoOutput] = useState<string>("");
   const [notice, setNotice] = useState<string | null>(null);
 
   useEffect(() => {
+    if (window === window.parent) return;
     let active = true;
     const probeForge = async () => {
       const res = await safeForgeInvoke<{
@@ -53,19 +59,22 @@ export default function App() {
         context?: ReleaseContextInput;
         items?: Array<{ context: ReleaseContextInput }>;
       }>("getIssueAudit");
-      if (!active || !res) return;
+      if (!active) return;
+      if (!res) return setView("error");
       if (res.context) {
-        setForgeConnected(true);
+        setView("live");
         setIssues([res.context]);
         setActiveKey(res.context.issueKey);
-        if (res.context.policy?.maxRunbookAgeDays) {
-          setMaxRunbookAgeDays(res.context.policy.maxRunbookAgeDays);
-        }
-      } else if (res.mode === "project" && Array.isArray(res.items) && res.items.length > 0) {
-        setForgeConnected(true);
+        setProjectView(false);
+      } else if (res.mode === "project" && Array.isArray(res.items)) {
+        if (!res.items.length) return setView("empty");
+        setView("live");
+        setProjectView(true);
         const liveIssues = res.items.map((x) => x.context);
         setIssues(liveIssues);
         setActiveKey(liveIssues[0].issueKey);
+      } else {
+        setView("error");
       }
     };
     void probeForge();
@@ -79,14 +88,14 @@ export default function App() {
     [issues, activeKey]
   );
 
-  const report = useMemo(
-    () =>
-      evaluateReleaseReadiness({
-        ...currentIssue,
-        policy: { maxRunbookAgeDays, requireRollbackForHighPriority: true },
-      }),
-    [currentIssue, maxRunbookAgeDays]
+  const maxRunbookAgeDays = forgeConnected ? currentIssue.policy?.maxRunbookAgeDays ?? 60 : sandboxDays;
+  const readOnly = projectView || Boolean(currentIssue.dataUnavailable);
+  const evaluate = (issue: ReleaseContextInput) => evaluateReleaseReadiness(
+    forgeConnected ? issue : {
+      ...issue, policy: { maxRunbookAgeDays: sandboxDays, requireRollbackForHighPriority: true },
+    }
   );
+  const report = evaluate(currentIssue);
 
   const updateCurrentIssue = (updater: (prev: ReleaseContextInput) => ReleaseContextInput) => {
     setIssues((prev) =>
@@ -94,21 +103,40 @@ export default function App() {
     );
   };
 
+  const saveChange = async (patch: {
+    checklist?: ReleaseContextInput["checklist"];
+    waiverReason?: string;
+    maxRunbookAgeDays?: number;
+  }) => {
+    if (readOnly || saving || !forgeConnected) return;
+    setSaving(true);
+    setNotice(null);
+    try {
+      const saved = await safeForgeInvoke<{ ok?: boolean; context?: ReleaseContextInput }>("saveChecklist", patch);
+      const confirmed = saved?.context;
+      if (!saved?.ok || !confirmed || confirmed.issueKey !== currentIssue.issueKey || confirmed.dataUnavailable ||
+          (patch.maxRunbookAgeDays !== undefined && confirmed.policy?.maxRunbookAgeDays !== patch.maxRunbookAgeDays) ||
+          (patch.waiverReason && confirmed.waiver?.reason !== patch.waiverReason) ||
+          (patch.checklist && Object.entries(patch.checklist).some(([k,v]) =>
+            confirmed.checklist?.[k as keyof typeof confirmed.checklist] !== v))) {
+        setNotice("Save not confirmed. Reload the issue to check its saved state.");
+        return;
+      }
+      updateCurrentIssue(() => confirmed);
+      setRovoOutput("");
+      if (patch.waiverReason) setWaiverReason("");
+      setNotice("Saved changes to " + confirmed.issueKey + ".");
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const toggleChecklist = async (field: keyof ReleaseContextInput["checklist"]) => {
     const nextChecklist = {
       ...currentIssue.checklist,
       [field]: !currentIssue.checklist[field],
     };
-    if (forgeConnected) {
-      const saved = await safeForgeInvoke<{ ok?: boolean; context?: ReleaseContextInput }>("saveChecklist", {
-        checklist: nextChecklist,
-        maxRunbookAgeDays,
-      });
-      if (saved?.context) {
-        updateCurrentIssue(() => saved.context!);
-        return;
-      }
-    }
+    if (forgeConnected) return saveChange({ checklist: nextChecklist });
     updateCurrentIssue((prev) => ({ ...prev, checklist: nextChecklist }));
   };
 
@@ -150,24 +178,7 @@ export default function App() {
     e.preventDefault();
     const cleanReason = waiverReason.trim();
     if (cleanReason.length < 8) return;
-    if (forgeConnected) {
-      const saved = await safeForgeInvoke<{ ok?: boolean; context?: ReleaseContextInput; error?: string }>(
-        "saveChecklist",
-        {
-          checklist: currentIssue.checklist,
-          waiverReason: cleanReason,
-          maxRunbookAgeDays,
-        }
-      );
-      if (saved?.context) {
-        updateCurrentIssue(() => saved.context!);
-        setWaiverReason("");
-        setNotice(`24h server-signed exception waiver attached to ${currentIssue.issueKey}.`);
-      } else {
-        setNotice(saved?.error ?? "Could not persist waiver in Jira context.");
-      }
-      return;
-    }
+    if (forgeConnected) return saveChange({ waiverReason: cleanReason });
     updateCurrentIssue((prev) => ({
       ...prev,
       waiver: {
@@ -177,7 +188,7 @@ export default function App() {
       },
     }));
     setWaiverReason("");
-    setNotice(`24h signed exception waiver attached to ${currentIssue.issueKey} (BLOCK downgraded to HOLD).`);
+    setNotice(`24h demo waiver attached to ${currentIssue.issueKey} (BLOCK downgraded to HOLD).`);
   };
 
   const handleRunRovoAction = async (actionKey: "audit-issue-readiness" | "generate-rollback-plan" | "post-gate-comment") => {
@@ -196,13 +207,13 @@ export default function App() {
             2
           )
       );
-      setNotice(`Rovo Agent audited ${currentIssue.issueKey}: Verdict ${report.verdict} (${report.score}/100).`);
+      setNotice(`Local audit preview for ${currentIssue.issueKey} · ${report.verdict} (${report.score}/100).`);
     } else if (actionKey === "generate-rollback-plan") {
       setRovoOutput(
         `// rovo:agent -> action: generate-rollback-plan({ issueKey: "${currentIssue.issueKey}" })\n` +
           report.rollbackSteps.join("\n")
       );
-      setNotice(`Rovo Agent generated ${report.rollbackSteps.length}-step rollback runbook for ${currentIssue.issueKey}.`);
+      setNotice(`Previewing ${report.rollbackSteps.length} rollback steps for ${currentIssue.issueKey}.`);
     } else {
       const comment = formatJiraGateComment(report);
       setRovoOutput(
@@ -217,9 +228,23 @@ export default function App() {
         );
         return;
       }
-      setNotice(`Prepared signed ShipGate audit comment for Jira issue ${currentIssue.issueKey}.`);
+      setNotice(`Previewed a sample audit comment for Jira issue ${currentIssue.issueKey}.`);
     }
   };
+
+  if (view !== "sandbox" && view !== "live") {
+    return (
+      <main className="sg-shell">
+        <h1 className="sg-title">ShipGate</h1>
+        <p role={view === "error" ? "alert" : "status"}>
+          {view === "loading" ? "Loading Jira issues…"
+            : view === "empty" ? "No open issues in this project."
+            : "Could not load Jira data. Check your project access and try again."}
+        </p>
+        {view !== "loading" && <button onClick={() => window.location.reload()}>Refresh</button>}
+      </main>
+    );
+  }
 
   return (
     <div className="sg-shell">
@@ -248,10 +273,16 @@ export default function App() {
             Runbook SLA:
             <select
               value={maxRunbookAgeDays}
-              onChange={(e) => setMaxRunbookAgeDays(Number(e.target.value))}
+              disabled={readOnly || saving}
+              onChange={(e) => {
+                const days = Number(e.target.value);
+                if (forgeConnected) void saveChange({ maxRunbookAgeDays: days });
+                else setSandboxDays(days);
+              }}
               aria-label="Runbook freshness policy days"
               style={{ border: "none", background: "transparent", fontWeight: 700, color: "inherit" }}
             >
+              {![30, 60, 90].includes(maxRunbookAgeDays) && <option value={maxRunbookAgeDays}>{maxRunbookAgeDays}d</option>}
               <option value={30}>30d</option>
               <option value={60}>60d</option>
               <option value={90}>90d</option>
@@ -264,10 +295,7 @@ export default function App() {
       <div className="sg-issue-bar">
         <div className="sg-tabs" role="tablist" aria-label="Release candidate issues">
           {issues.map((item) => {
-            const evalItem = evaluateReleaseReadiness({
-              ...item,
-              policy: { maxRunbookAgeDays, requireRollbackForHighPriority: true },
-            });
+            const evalItem = evaluate(item);
             return (
               <button
                 key={item.issueKey}
@@ -300,6 +328,7 @@ export default function App() {
         </span>
       </div>
 
+      {projectView && <p role="status">Read-only project view. Open the Jira issue to edit its checklist, policy or waiver, or post a comment.</p>}
       {notice && (
         <div className="pill blue" style={{ borderRadius: 8, padding: "8px 12px", justifyContent: "space-between" }}>
           <span>{notice}</span>
@@ -466,7 +495,7 @@ export default function App() {
           {/* Forge Storage Operator Checklist */}
           <div>
             <div className="card-eyebrow" style={{ marginBottom: 6 }}>
-              Operator Sign-Offs (Persisted in @forge/kvs)
+              {forgeConnected ? "Saved operator sign-offs" : "Practice sign-offs (local only)"}
             </div>
             <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
               {(
@@ -481,6 +510,7 @@ export default function App() {
                   <span>{label}</span>
                   <input
                     type="checkbox"
+                    disabled={readOnly || saving}
                     checked={currentIssue.checklist[key]}
                     onChange={() => void toggleChecklist(key)}
                   />
@@ -489,16 +519,18 @@ export default function App() {
             </div>
           </div>
 
-          {report.verdict === "BLOCK" && (
+          {!readOnly && report.verdict === "BLOCK" && (
             <form onSubmit={handleApplyWaiver} style={{ display: "flex", gap: 8 }}>
               <input
                 type="text"
                 className="input"
                 placeholder="Emergency waiver reason (min 8 chars)..."
+                maxLength={240}
+                disabled={saving}
                 value={waiverReason}
                 onChange={(e) => setWaiverReason(e.target.value)}
               />
-              <button type="submit" className="btn sm">
+              <button disabled={saving} type="submit" className="btn sm">
                 Sign Waiver
               </button>
             </form>
@@ -519,7 +551,7 @@ export default function App() {
               onClick={() => handleRunRovoAction("audit-issue-readiness")}
             >
               <Bot size={15} />
-              Run Rovo: audit-issue-readiness
+              Preview release audit
             </button>
             <button
               type="button"
@@ -527,15 +559,16 @@ export default function App() {
               onClick={() => handleRunRovoAction("generate-rollback-plan")}
             >
               <ShieldCheck size={15} />
-              Run Rovo: generate-rollback-plan
+              Preview rollback plan
             </button>
             <button
               type="button"
               className="btn"
+              disabled={readOnly || saving}
               onClick={() => handleRunRovoAction("post-gate-comment")}
             >
               <MessageSquarePlus size={15} />
-              Post Signed Gate Comment to Jira
+              {forgeConnected ? "Post Gate Comment to Jira" : "Preview Gate Comment"}
             </button>
           </div>
 

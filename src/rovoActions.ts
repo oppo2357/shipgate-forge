@@ -79,6 +79,14 @@ export async function syncIssueGateProperty(
   }
 }
 
+function runbookPageId(link: URL): string | undefined {
+  if (link.pathname === "/wiki/pages/viewpage.action") {
+    const ids = link.searchParams.getAll("pageId");
+    return ids.length === 1 && /^[1-9]\d*$/.test(ids[0]) ? ids[0] : undefined;
+  }
+  return /^\/wiki\/(?:spaces\/[^/]+\/)?pages\/([1-9]\d*)(?:\/|$)/.exec(link.pathname)?.[1];
+}
+
 export async function fetchLiveIssueContext(
   issueKey: string,
   options?: { useAppAuth?: boolean }
@@ -179,31 +187,27 @@ export async function fetchLiveIssueContext(
     const rlRes = await client.requestJira(route`/rest/api/3/issue/${issueKey}/remotelink`);
     if (rlRes.ok) {
       const rls = (await rlRes.json()) as Array<Record<string, unknown>>;
-      const confluenceLinks = (Array.isArray(rls) ? rls : []).filter((rl) => {
+      const confluenceLinks = (Array.isArray(rls) ? rls : []).flatMap((rl) => {
         const obj = (rl.object ?? {}) as Record<string, unknown>;
-        const url = String(obj.url ?? "");
-        if (!url.includes("/wiki/")) return false;
-        if (siteHost) {
-          try {
-            return new URL(url).host.toLowerCase() === siteHost;
-          } catch {
-            return false;
-          }
+        try {
+          const link = new URL(String(obj.url ?? ""));
+          if (link.protocol !== "https:" || !link.pathname.startsWith("/wiki/")) return [];
+          if (siteHost && link.host !== siteHost) return [];
+          // Keep a visible unverified entry when the Jira site is unknown.
+          return [{ rl, obj, url: link.href, pageId: siteHost ? runbookPageId(link) : undefined }];
+        } catch {
+          return [];
         }
-        return true;
       });
 
       runbooks = await Promise.all(
-        confluenceLinks.map(async (rl): Promise<LinkedRunbook> => {
-          const obj = (rl.object ?? {}) as Record<string, unknown>;
-          const url = String(obj.url ?? "");
-          const pageIdMatch = url.match(/pages\/(\d+)/);
+        confluenceLinks.map(async ({ rl, obj, url, pageId }): Promise<LinkedRunbook> => {
           let daysSinceUpdate: number | null = null;
           let hasRollbackSection = false;
-          if (pageIdMatch?.[1]) {
+          if (pageId) {
             try {
               const cRes = await client.requestConfluence(
-                route`/wiki/api/v2/pages/${pageIdMatch[1]}?body-format=storage`
+                route`/wiki/api/v2/pages/${pageId}?body-format=storage`
               );
               if (cRes.ok) {
                 const cPage = (await cRes.json()) as Record<string, unknown>;
@@ -220,7 +224,7 @@ export async function fetchLiveIssueContext(
             }
           }
           return {
-            id: pageIdMatch?.[1] ?? String(rl.id ?? "rb"),
+            id: pageId ?? String(rl.id ?? "rb"),
             title: String(obj.title ?? "Linked Confluence Runbook"),
             url,
             daysSinceUpdate,
@@ -267,9 +271,10 @@ export async function fetchProjectReleaseBoard(
   const res = await api
     .asUser()
     .requestJira(route`/rest/api/3/search/jql?jql=${jql}&maxResults=10&fields=key`);
-  if (!res.ok) return [];
+  if (!res.ok) throw new Error("Jira project search failed");
   const data = (await res.json()) as { issues?: Array<{ key?: string }> };
-  const keys = (data.issues ?? []).map((i) => String(i.key ?? "")).filter(Boolean);
+  if (!Array.isArray(data.issues)) throw new Error("Missing Jira search results");
+  const keys = data.issues.map((i) => String(i.key ?? "")).filter(Boolean);
   const contexts = await Promise.all(keys.map((k) => fetchLiveIssueContext(k)));
   return contexts.map((ctx) => ({ context: ctx, report: evaluateReleaseReadiness(ctx) }));
 }
