@@ -1,5 +1,6 @@
 import api, { route } from "@forge/api";
 import { kvs } from "@forge/kvs";
+import { Parser } from "htmlparser2";
 import {
   buildJiraGateAdf,
   evaluateReleaseReadiness,
@@ -79,6 +80,26 @@ export async function syncIssueGateProperty(
   }
 }
 
+function mentionsRollback(storage: unknown): boolean {
+  if (typeof storage !== "string") return false;
+  const parts: string[] = [];
+  let hidden = 0;
+  const excluded = /^(?:ac:parameter|script|style)$/i;
+  const block = /^(?:h[1-6]|p|div|li|td|th|br|pre)$/i;
+  new Parser({
+    onopentag(name) {
+      if (excluded.test(name)) hidden++;
+      if (block.test(name)) parts.push(" ");
+    },
+    onclosetag(name) {
+      if (excluded.test(name)) hidden--;
+      if (block.test(name)) parts.push(" ");
+    },
+    ontext(text) { if (!hidden) parts.push(text); },
+  }, { xmlMode: true }).end(storage);
+  return /\b(?:roll[\s-]*back|revert|mitigation|back[\s-]*out)\b/i.test(parts.join(""));
+}
+
 function runbookPageId(link: URL): string | undefined {
   if (link.pathname === "/wiki/pages/viewpage.action") {
     const ids = link.searchParams.getAll("pageId");
@@ -94,52 +115,51 @@ export async function fetchLiveIssueContext(
   const useAppAuth = options?.useAppAuth ?? false;
   const client = getClient(useAppAuth);
 
-  let res: Awaited<ReturnType<typeof client.requestJira>>;
+  function unavailable(dataUnavailable: string): ReleaseContextInput {
+    return {
+      issueKey,
+      summary: issueKey,
+      priority: "Highest",
+      status: "Unknown",
+      assignee: "Unassigned",
+      labels: [],
+      description: "",
+      subtasksTotal: 0,
+      subtasksDone: 0,
+      blockers: [],
+      runbooks: [],
+      checklist: { ...DEFAULT_CHECKLIST },
+      waiver: null,
+      dataUnavailable,
+    };
+  }
+
+  let data: Record<string, unknown>;
   try {
-    res = await client.requestJira(
+    const res = await client.requestJira(
       route`/rest/api/3/issue/${issueKey}?fields=summary,description,priority,status,assignee,labels,subtasks,issuelinks`
     );
-  } catch (err) {
-    return {
-      issueKey,
-      summary: issueKey,
-      priority: "Highest",
-      status: "Unknown",
-      assignee: "Unassigned",
-      labels: [],
-      description: "",
-      subtasksTotal: 0,
-      subtasksDone: 0,
-      blockers: [],
-      runbooks: [],
-      checklist: { ...DEFAULT_CHECKLIST },
-      waiver: null,
-      dataUnavailable: `Jira API request failed (${err instanceof Error ? err.message : "network error"}).`,
-    };
+    if (!res.ok) {
+      return unavailable(`Jira returned HTTP ${res.status} for ${issueKey} - verify issue key and user permissions.`);
+    }
+    data = (await res.json()) as Record<string, unknown>;
+  } catch {
+    return unavailable(`Jira request failed or returned invalid JSON for ${issueKey}.`);
   }
 
-  if (!res.ok) {
-    return {
-      issueKey,
-      summary: issueKey,
-      priority: "Highest",
-      status: "Unknown",
-      assignee: "Unassigned",
-      labels: [],
-      description: "",
-      subtasksTotal: 0,
-      subtasksDone: 0,
-      blockers: [],
-      runbooks: [],
-      checklist: { ...DEFAULT_CHECKLIST },
-      waiver: null,
-      dataUnavailable: `Jira returned HTTP ${res.status} for ${issueKey} — verify issue key and user permissions.`,
-    };
+  const fields = (data?.fields ?? {}) as Record<string, unknown>;
+  // Only explicit empty arrays establish that there are no dependencies.
+  const { subtasks, issuelinks: links } = fields;
+  if (!Array.isArray(subtasks) || !subtasks.every(task => task?.fields?.status?.statusCategory?.key)) {
+    return unavailable(`Missing or incomplete subtasks for ${issueKey}. Check Jira field visibility.`);
   }
-
-  const data = (await res.json()) as Record<string, unknown>;
+  if (!Array.isArray(links) || !links.every(link =>
+    (link?.type?.name || link?.type?.inward) &&
+    (link.inwardIssue?.key || link.outwardIssue?.key)
+  )) {
+    return unavailable(`Missing or incomplete issuelinks for ${issueKey}. Check Jira field visibility.`);
+  }
   const issueId = String(data.id ?? issueKey);
-  const fields = (data.fields ?? {}) as Record<string, unknown>;
 
   let siteHost = "";
   try {
@@ -150,7 +170,6 @@ export async function fetchLiveIssueContext(
     siteHost = "";
   }
 
-  const subtasks = Array.isArray(fields.subtasks) ? (fields.subtasks as Array<Record<string, unknown>>) : [];
   const subtasksDone = subtasks.filter((st) => {
     const stFields = (st.fields ?? {}) as Record<string, unknown>;
     const stStatus = (stFields.status ?? {}) as Record<string, unknown>;
@@ -158,7 +177,6 @@ export async function fetchLiveIssueContext(
     return cat.key === "done";
   }).length;
 
-  const links = Array.isArray(fields.issuelinks) ? (fields.issuelinks as Array<Record<string, unknown>>) : [];
   const blockers: LinkedBlocker[] = [];
   for (const lk of links) {
     const typeObj = (lk.type ?? {}) as Record<string, unknown>;
@@ -216,8 +234,8 @@ export async function fetchLiveIssueContext(
                 if (!Number.isNaN(created)) {
                   daysSinceUpdate = Math.max(0, Math.floor((Date.now() - created) / 86_400_000));
                 }
-                const bodyStr = JSON.stringify(cPage.body ?? "");
-                hasRollbackSection = /rollback|revert|mitigation|backout/i.test(bodyStr);
+                const body = cPage.body as { storage?: { value?: unknown } } | undefined;
+                hasRollbackSection = mentionsRollback(body?.storage?.value);
               }
             } catch {
               daysSinceUpdate = null;

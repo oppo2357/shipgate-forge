@@ -239,12 +239,14 @@ export function evaluateReleaseReadiness(input: ReleaseContextInput, nowMs = Dat
     });
   } else {
     const verifiedRunbooks = input.runbooks.filter((r) => r.daysSinceUpdate !== null);
+    const required = requireRollbackHigh && (input.priority === "Highest" || input.priority === "High");
     if (verifiedRunbooks.length === 0) {
       score -= 12;
-      warningCount += 1;
+      if (required) hardBlockerCount += 1;
+      else warningCount += 1;
       findings.push({
         id: "confluence-runbook",
-        severity: "WARNING",
+        severity: required ? "BLOCKER" : "WARNING",
         title: "Confluence runbook freshness unverified",
         detail: `Could not read page metadata for "${input.runbooks[0].title}". Confirm read:page:confluence permission and page link.`,
         pointsDelta: -12,
@@ -254,7 +256,7 @@ export function evaluateReleaseReadiness(input: ReleaseContextInput, nowMs = Dat
         (a, b) => (a.daysSinceUpdate ?? 9999) - (b.daysSinceUpdate ?? 9999)
       )[0];
       const age = freshest.daysSinceUpdate ?? 9999;
-      if (age > maxRunbookAge) {
+      if (age > maxRunbookAge && (!required || freshest.hasRollbackSection)) {
         score -= 12;
         warningCount += 1;
         findings.push({
@@ -264,18 +266,14 @@ export function evaluateReleaseReadiness(input: ReleaseContextInput, nowMs = Dat
           detail: `"${freshest.title}" exceeds the ${maxRunbookAge}-day freshness policy.`,
           pointsDelta: -12,
         });
-      } else if (
-        !freshest.hasRollbackSection &&
-        requireRollbackHigh &&
-        (input.priority === "Highest" || input.priority === "High")
-      ) {
+      } else if (required && !freshest.hasRollbackSection) {
         score -= 15;
         hardBlockerCount += 1;
         findings.push({
           id: "confluence-runbook",
           severity: "BLOCKER",
-          title: "Confluence runbook missing Rollback section",
-          detail: `"${freshest.title}" was updated ${age}d ago but lacks explicit rollback commands.`,
+          title: "Rollback evidence missing from Confluence runbook",
+          detail: `"${freshest.title}" has no detected rollback terms.${age > maxRunbookAge ? ` Also stale (${age}d, limit ${maxRunbookAge}d).` : ""}`,
           pointsDelta: -15,
         });
       } else {
@@ -284,7 +282,7 @@ export function evaluateReleaseReadiness(input: ReleaseContextInput, nowMs = Dat
           severity: "PASS",
           title: `Confluence runbook fresh (${age}d ago)`,
           detail: freshest.hasRollbackSection
-            ? `"${freshest.title}" verified with rollback procedure.`
+            ? `"${freshest.title}" contains rollback-related terms. Verify the steps before release.`
             : `"${freshest.title}" updated within ${maxRunbookAge}d policy.`,
           pointsDelta: 0,
         });

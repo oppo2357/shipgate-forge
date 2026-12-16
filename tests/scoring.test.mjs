@@ -181,3 +181,28 @@ test("word-boundary blast detection avoids false positives and manifest declares
   assert.match(mf, /handler: rovoActions\.postComment/);
   assert.match(mf, /handler: rovoActions\.validateTransition/);
 });
+
+for (const age of [null, 61, 60]) {
+  test("required rollback evidence cannot be bypassed at runbook age " + age, () => {
+    const input = {
+      issueKey: "DOC-1", summary: "Update help", description: "Given help, When opened, Then text appears.",
+      priority: "High", status: "Ready", assignee: "A", labels: [],
+      subtasksTotal: 0, subtasksDone: 0, blockers: [],
+      runbooks: [{ id: "1", title: "Help", url: "https://example.org", daysSinceUpdate: age, hasRollbackSection: false }],
+      checklist: { featureFlagGuarded: true, rollbackVerified: true, monitoringAlertsConfigured: true, canaryPlanApproved: true },
+    };
+    const finding = data => evaluateReleaseReadiness(data).findings.find(f => f.id === "confluence-runbook");
+    assert.equal(finding(input).severity, "BLOCKER");
+    assert.equal(evaluateReleaseReadiness(input).verdict, "BLOCK");
+    if (age === 61) {
+      const unknown = { ...input.runbooks[0], id: "2", daysSinceUpdate: null, hasRollbackSection: true };
+      const mixed = { ...input, runbooks: [unknown, ...input.runbooks] };
+      assert.equal(finding(mixed).severity, "BLOCKER");
+      assert.match(finding(mixed).detail, /61d/);
+    }
+    const optional = { ...input, policy: { maxRunbookAgeDays: 60, requireRollbackForHighPriority: false } };
+    assert.equal(finding(optional).severity, age === 60 ? "PASS" : "WARNING");
+    input.runbooks[0].hasRollbackSection = true;
+    assert.equal(finding(input).severity, age === 60 ? "PASS" : age === null ? "BLOCKER" : "WARNING");
+  });
+}
