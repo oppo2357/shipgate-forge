@@ -324,7 +324,8 @@ export async function postGateComment(issueKey: string): Promise<{
   } catch {
     return { ...base, ok: null, status: null, error: "Comment unconfirmed. Check Jira before retrying." };
   }
-  if (res.status === 408 || res.status >= 500) {
+  // Jira Add comment confirms creation with 201. A 202 is not confirmation.
+  if (res.status === 408 || res.status >= 500 || (res.ok && res.status !== 201)) {
     return { ...base, ok: null, status: res.status, error: "Comment unconfirmed. Check Jira before retrying." };
   }
   if (!res.ok) return { ...base, ok: false, status: res.status };

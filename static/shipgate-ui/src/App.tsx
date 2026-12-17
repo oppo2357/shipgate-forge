@@ -49,6 +49,7 @@ export default function App() {
   const [waiverReason, setWaiverReason] = useState("");
   const [rovoOutput, setRovoOutput] = useState<string>("");
   const [notice, setNotice] = useState<string | null>(null);
+  const [commentState, setCommentState] = useState<"ready" | "pending" | "posted" | "unknown">("ready");
 
   useEffect(() => {
     if (window === window.parent) return;
@@ -220,17 +221,22 @@ export default function App() {
         `// rovo:agent -> action: post-gate-comment({ issueKey: "${currentIssue.issueKey}" })\n` + comment
       );
       if (forgeConnected) {
+        if (commentState !== "ready") return;
+        setCommentState("pending");
         const posted = await safeForgeInvoke<{
           ok: boolean | null; propertySynced: boolean; error?: string; status: number | null;
         }>("postAuditComment");
         if (posted?.ok == null) {
+          setCommentState("unknown");
           setNotice("Comment unconfirmed. Check Jira before retrying.");
         } else if (!posted.ok) {
+          setCommentState("ready");
           setNotice(posted.error ?? `Jira returned HTTP ${posted.status}. Check the issue before retrying.`);
         } else {
+          setCommentState("posted");
           setNotice(posted.propertySynced
             ? `Posted the audit report to ${currentIssue.issueKey}.`
-            : "Comment posted. Gate property update unconfirmed. Do not repost.");
+            : "Comment posted. Gate property update unconfirmed. Reload the issue panel to refresh the gate without reposting.");
         }
         return;
       }
@@ -570,11 +576,14 @@ export default function App() {
             <button
               type="button"
               className="btn"
-              disabled={readOnly || saving}
+              disabled={readOnly || saving || (forgeConnected && commentState !== "ready")}
               onClick={() => handleRunRovoAction("post-gate-comment")}
             >
               <MessageSquarePlus size={15} />
-              {forgeConnected ? "Post Gate Comment to Jira" : "Preview Gate Comment"}
+              {!forgeConnected ? "Preview Gate Comment" : {
+                ready: "Post Gate Comment to Jira", pending: "Posting…",
+                posted: "Comment posted", unknown: "Check Jira for comment"
+              }[commentState]}
             </button>
           </div>
 

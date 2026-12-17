@@ -17,7 +17,10 @@ function mockActions(fields, calls = [], mode = "empty") {
       if (mode === "denied") return { ok: false, status: 403 };
       if (options?.method === "POST" && mode === "postDenied") return { ok: false, status: 403 };
       if (options?.method === "POST" && mode === "postTimeout") throw Error("timeout");
-      if (options?.method === "POST" && typeof mode === "number") return { ok: false, status: mode };
+      if (options?.method === "POST") {
+        const status = typeof mode === "number" ? mode : 201;
+        return { ok: status >= 200 && status < 300, status };
+      }
       if (options?.method === "PUT" && mode === "putDenied") return { ok: false, status: 403 };
       if (options?.method === "PUT" && mode === "putTimeout") throw Error("timeout");
       const links = ["readable", "linked"].includes(mode) ? [{object: {url: "https://test.invalid/wiki/pages/456"}}] : [];
@@ -75,7 +78,7 @@ test("missing issue context does not access Jira or post anything", async () => 
   assert.deepEqual(calls, []);
 });
 
-for (const mode of ["empty", "denied", "postDenied", "postTimeout", 408, 502, "putDenied", "putTimeout"]) {
+for (const mode of ["empty", "denied", "postDenied", "postTimeout", 200, 202, 408, 502, "putDenied", "putTimeout"]) {
   test("explicit comment: " + mode, async () => {
     const calls = [];
     const actions = mockActions({ subtasks: [], issuelinks: [] }, calls, mode);
