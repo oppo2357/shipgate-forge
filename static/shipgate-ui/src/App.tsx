@@ -220,12 +220,18 @@ export default function App() {
         `// rovo:agent -> action: post-gate-comment({ issueKey: "${currentIssue.issueKey}" })\n` + comment
       );
       if (forgeConnected) {
-        const posted = await safeForgeInvoke<{ ok?: boolean }>("postAuditComment");
-        setNotice(
-          posted?.ok
-            ? `Posted rich ADF ShipGate audit comment to ${currentIssue.issueKey}.`
-            : `Failed to post comment to ${currentIssue.issueKey} — verify Jira permissions.`
-        );
+        const posted = await safeForgeInvoke<{
+          ok: boolean | null; propertySynced: boolean; error?: string; status: number | null;
+        }>("postAuditComment");
+        if (posted?.ok == null) {
+          setNotice("Comment unconfirmed. Check Jira before retrying.");
+        } else if (!posted.ok) {
+          setNotice(posted.error ?? `Jira returned HTTP ${posted.status}. Check the issue before retrying.`);
+        } else {
+          setNotice(posted.propertySynced
+            ? `Posted the audit report to ${currentIssue.issueKey}.`
+            : "Comment posted. Gate property update unconfirmed. Do not repost.");
+        }
         return;
       }
       setNotice(`Previewed a sample audit comment for Jira issue ${currentIssue.issueKey}.`);

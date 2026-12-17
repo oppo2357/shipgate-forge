@@ -95,7 +95,7 @@ resolver.define("postAuditComment", async ({ context }) => {
     return { ok: false, status: 400, error: "postAuditComment requires an active Jira issue panel context" };
   }
   const res = await postGateComment(issueKey);
-  return { ok: res.ok, status: res.status, commentText: res.commentText, report: res.report };
+  return res;
 });
 
 export const handler = resolver.getDefinitions();

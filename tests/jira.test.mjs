@@ -15,7 +15,12 @@ function mockActions(fields, calls = [], mode = "empty") {
     async requestJira(path, options) {
       calls.push([auth, options?.method ?? "GET", path.split("?")[0]]);
       if (mode === "denied") return { ok: false, status: 403 };
-      const links = mode === "empty" ? [] : [{object: {url: "https://test.invalid/wiki/pages/456"}}];
+      if (options?.method === "POST" && mode === "postDenied") return { ok: false, status: 403 };
+      if (options?.method === "POST" && mode === "postTimeout") throw Error("timeout");
+      if (options?.method === "POST" && typeof mode === "number") return { ok: false, status: mode };
+      if (options?.method === "PUT" && mode === "putDenied") return { ok: false, status: 403 };
+      if (options?.method === "PUT" && mode === "putTimeout") throw Error("timeout");
+      const links = ["readable", "linked"].includes(mode) ? [{object: {url: "https://test.invalid/wiki/pages/456"}}] : [];
       return { ok: true, status: 200, json: async () => path.includes("remotelink")
         ? links : { id: "123", fields, self: "https://test.invalid/rest/api/3/issue/123" } };
     },
@@ -70,13 +75,23 @@ test("missing issue context does not access Jira or post anything", async () => 
   assert.deepEqual(calls, []);
 });
 
-test("explicit comment action still records the gate and posts once", async () => {
-  const calls = [];
-  const actions = mockActions({ subtasks: [], issuelinks: [] }, calls);
-  assert.equal((await actions.postComment({ issueKey: "OPS-7" })).posted, true);
-  assert.deepEqual(calls, [...reads, ["user", "PUT", issuePath + "/properties/shipgate"],
-    ["user", "POST", issuePath + "/comment"]]);
-});
+for (const mode of ["empty", "denied", "postDenied", "postTimeout", 408, 502, "putDenied", "putTimeout"]) {
+  test("explicit comment: " + mode, async () => {
+    const calls = [];
+    const actions = mockActions({ subtasks: [], issuelinks: [] }, calls, mode);
+    const result = await actions.postComment({ issueKey: "OPS-7" });
+    const confirmed = ["empty", "putDenied", "putTimeout"].includes(mode);
+    const expected = mode === "denied" ? reads.slice(0, 1) : [...reads];
+    if (mode !== "denied") expected.push(["user", "POST", issuePath + "/comment"]);
+    if (confirmed) expected.push(["user", "PUT", issuePath + "/properties/shipgate"]);
+    assert.deepEqual(calls, expected);
+    const uncertain = mode === "postTimeout" || typeof mode === "number";
+    assert.equal(result.posted, uncertain ? null : confirmed);
+    assert.equal(result.propertySynced, mode === "empty");
+    if (mode === "postDenied") assert.equal(result.status, 403);
+    if (uncertain) assert.match(result.error, /check Jira/i);
+  });
+}
 
 test("explicit empty Jira dependency lists are valid", async () => {
   const ctx = await read({ subtasks: [], issuelinks: [] });

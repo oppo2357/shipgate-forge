@@ -64,9 +64,9 @@ export async function syncIssueGateProperty(
   issueKey: string,
   report: GateAuditReport,
   useAppAuth = false
-): Promise<void> {
+): Promise<boolean> {
   try {
-    await getClient(useAppAuth).requestJira(route`/rest/api/3/issue/${issueKey}/properties/shipgate`, {
+    const response = await getClient(useAppAuth).requestJira(route`/rest/api/3/issue/${issueKey}/properties/shipgate`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -75,8 +75,9 @@ export async function syncIssueGateProperty(
         auditedAt: report.auditedAt,
       }),
     });
+    return response.ok;
   } catch {
-    // Non-fatal if user lacks property write permission
+    return false;
   }
 }
 
@@ -298,24 +299,37 @@ export async function fetchProjectReleaseBoard(
 }
 
 export async function postGateComment(issueKey: string): Promise<{
-  ok: boolean;
-  status: number;
+  ok: boolean | null;
+  status: number | null;
+  propertySynced: boolean;
+  error?: string;
   commentText: string;
   report: GateAuditReport;
 }> {
   const issueCtx = await fetchLiveIssueContext(issueKey);
   const report = evaluateReleaseReadiness(issueCtx);
-  await syncIssueGateProperty(issueKey, report, false);
   const commentText = formatJiraGateComment(report);
+  const base = { commentText, report, propertySynced: false };
+  if (issueCtx.dataUnavailable) {
+    return { ...base, ok: false, status: null, error: "Issue data unavailable. No comment attempted." };
+  }
   const adfBody = buildJiraGateAdf(report);
-
-  const res = await api.asUser().requestJira(route`/rest/api/3/issue/${issueKey}/comment`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ body: adfBody }),
-  });
-
-  return { ok: res.ok, status: res.status, commentText, report };
+  let res;
+  try {
+    res = await api.asUser().requestJira(route`/rest/api/3/issue/${issueKey}/comment`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ body: adfBody }),
+    });
+  } catch {
+    return { ...base, ok: null, status: null, error: "Comment unconfirmed. Check Jira before retrying." };
+  }
+  if (res.status === 408 || res.status >= 500) {
+    return { ...base, ok: null, status: res.status, error: "Comment unconfirmed. Check Jira before retrying." };
+  }
+  if (!res.ok) return { ...base, ok: false, status: res.status };
+  const propertySynced = await syncIssueGateProperty(issueKey, report, false);
+  return { ...base, ok: true, status: res.status, propertySynced };
 }
 
 type RovoActionPayload = {
@@ -361,6 +375,8 @@ export async function postComment(payload: RovoActionPayload) {
   const res = await postGateComment(issueKey);
   return {
     posted: res.ok,
+    propertySynced: res.propertySynced,
+    error: res.error,
     status: res.status,
     verdict: res.report.verdict,
     score: res.report.score,
