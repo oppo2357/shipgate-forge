@@ -49,7 +49,7 @@ modules:
       conversationStarters:
         - "Audit this issue's release readiness and blast radius"
         - "Generate a rollback checklist before Friday's deploy"
-        - "Post the signed ShipGate readiness report to this Jira ticket"
+        - "Post the ShipGate readiness report to this Jira ticket"
 
   action:
     - key: audit-issue-readiness

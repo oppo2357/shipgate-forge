@@ -334,9 +334,8 @@ export async function audit(payload: RovoActionPayload) {
     return { error: "Missing Jira issueKey. Open an issue or specify e.g. PAY-412." };
   }
   const issueCtx = await fetchLiveIssueContext(issueKey);
-  const report = evaluateReleaseReadiness(issueCtx);
-  await syncIssueGateProperty(issueKey, report, false);
-  return report;
+  // The Rovo audit is a GET action, including when triggered by automation.
+  return evaluateReleaseReadiness(issueCtx);
 }
 
 export async function rollback(payload: RovoActionPayload) {

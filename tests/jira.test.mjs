@@ -10,10 +10,11 @@ const js = ts.transpileModule(source, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }
 }).outputText;
 
-async function read(fields) {
-  const client = { requestJira: async path => ({
-    ok: true, json: async () => path.includes("remotelink") ? [] : { id: "123", fields }
-  }) };
+function mockActions(fields, methods = []) {
+  const client = { requestJira: async (path, options) => {
+    methods.push(options?.method ?? "GET");
+    return { ok: true, json: async () => path.includes("remotelink") ? [] : { id: "123", fields } };
+  } };
   const modules = {
     htmlparser2: parser,
     "@forge/api": { default: { asUser: () => client }, route: String.raw },
@@ -22,8 +23,23 @@ async function read(fields) {
   };
   const actions = {};
   new Function("exports", "require", js)(actions, name => modules[name]);
-  return actions.fetchLiveIssueContext("OPS-7");
+  return actions;
 }
+
+async function read(fields) {
+  return mockActions(fields).fetchLiveIssueContext("OPS-7");
+}
+
+test("Rovo GET actions read Jira without updating the gate property", async () => {
+  for (const action of ["audit", "rollback"]) {
+    const methods = [];
+    const actions = mockActions({ subtasks: [], issuelinks: [] }, methods);
+    const result = await actions[action]({ issueKey: "OPS-7" });
+    assert.ok(result.verdict);
+    assert.ok(methods.length);
+    assert.deepEqual([...new Set(methods)], ["GET"], action + ": " + methods.join(","));
+  }
+});
 
 test("explicit empty Jira dependency lists are valid", async () => {
   const ctx = await read({ subtasks: [], issuelinks: [] });
